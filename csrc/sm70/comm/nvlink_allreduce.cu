@@ -4,9 +4,30 @@
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
 #include "comm/nvlink_comm_common.cuh"
 
+#include <cstdlib>
+
 namespace onecat::comm {
 
 namespace {
+
+// ONECAT_LL_AR_PAYLOAD_GRID=1: scale the LL all-reduce grid with the payload
+// instead of the fixed NVLink-tuned 80-CTA grid. On verified PCIe P2P the idle
+// CTAs of the fixed grid pay a root-complex round trip each (~190us flat tax
+// per collective, measured on dual V100-PCIE); a payload-sized grid removes it.
+// One-time getenv (same pattern as is_nvlink_disabled_by_env); off by default.
+bool ll_ar_payload_grid_enabled() noexcept {
+  static const bool enabled = []() {
+    const char* v = std::getenv("ONECAT_LL_AR_PAYLOAD_GRID");
+    const bool on = v != nullptr && v[0] != '\0' && v[0] != '0';
+    if (on) {
+      std::fprintf(stderr,
+                   "[1cat-comm] ONECAT_LL_AR_PAYLOAD_GRID=1: payload-sized "
+                   "LL all-reduce grid enabled (PCIe root-complex tax relief)\n");
+    }
+    return on;
+  }();
+  return enabled;
+}
 
 // ---- Kernel 1b: 1-RTT Zero-Barrier Sentinel-Push LL AllReduce (TP2/TP4) ----
 // Direct NVLink volatile push into peer mailbox [parity][src_rank] with
@@ -15,7 +36,7 @@ namespace {
 // CUDA-Graph safe via per-block parity counter, strictly lmem == 0.
 // Single-pass push+poll loop avoids double HBM reads and overlaps NVLink flight
 // across waves (all kLlArBlocks = 80 CTAs are simultaneously resident on V100).
-template <int WORLD_SIZE, bool HALF>
+template <int WORLD_SIZE, bool HALF, bool GRIDVAR = false>
 __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allreduce_kernel(
     const P2PDevTable* __restrict__ tbl, const uint4* __restrict__ in_v,
     uint4* __restrict__ out_v, int npack, int self) {
@@ -24,7 +45,12 @@ __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allreduce_kernel(
   const uint32_t parity = ld_global_cv_u32(tbl->ll_ar_counter + blockIdx.x) & 1u;
   const int first = static_cast<int>(blockIdx.x) * kLlArThreads +
                     static_cast<int>(threadIdx.x);
-  constexpr int stride = kLlArBlocks * kLlArThreads;
+  // GRIDVAR=false keeps the compile-time 80*256 stride (byte-identical to the
+  // NVLink-tuned original); GRIDVAR=true walks the payload with the launched
+  // grid (required when grid < kLlArBlocks, else packs beyond the window are
+  // never processed). Per-block sub-channel partition (blk_off) is unchanged.
+  const int stride = GRIDVAR ? (static_cast<int>(gridDim.x) * blockDim.x)
+                             : (kLlArBlocks * kLlArThreads);
   uint4* const mine = tbl->ll_ar_buf[parity][self];
   const uint4 kEmpty =
       make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
@@ -1191,6 +1217,47 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     const int npack = static_cast<int>(total_bytes >> 4);
     const uint4* in_v = static_cast<const uint4*>(send_buf);
     uint4* out_v = static_cast<uint4*>(recv_buf);
+    if (ll_ar_payload_grid_enabled()) {
+      // Payload-sized grid. Constraint from the LL kernel's disjoint
+      // per-block sub-channel layout (kLlArBlockStrideU4 = 1638 uint4s):
+      // passes per CTA must stay <= 6 or a CTA's pass>=6 offsets spill past
+      // its window into the next block's channel (the fixed 80-CTA grid
+      // guarantees this via kLlArMaxPayloadU4 = 6*80*256). choose_ar_blocks
+      // caps at 64 CTAs, so lift to ceil(npack / (6*256)) when needed;
+      // cap 80 keeps blk_off windows inside the 131,072-uint4 channel. At
+      // max payload this converges to the original 80-CTA grid.
+      const size_t npack_sz = total_bytes >> 4;
+      const size_t grid_floor =
+          (npack_sz + 6u * kLlArThreads - 1u) / (6u * kLlArThreads);
+      int grid = choose_ar_blocks(
+          count, ptrs_vec16 ? (dtype == ONECAT_DTYPE_FP16 ? 8 : 4) : 1);
+      if (static_cast<size_t>(grid) < grid_floor)
+        grid = static_cast<int>(grid_floor);
+      if (grid > kLlArBlocks) grid = kLlArBlocks;
+      if (W == 4) {
+        if (dtype == ONECAT_DTYPE_FP16) {
+          p2p_ll_allreduce_kernel<4, true, true>
+              <<<grid, kLlArThreads, 0, cu_stream>>>(tbl, in_v, out_v,
+                                                     npack, self);
+        } else {
+          p2p_ll_allreduce_kernel<4, false, true>
+              <<<grid, kLlArThreads, 0, cu_stream>>>(tbl, in_v, out_v,
+                                                     npack, self);
+        }
+      } else {
+        if (dtype == ONECAT_DTYPE_FP16) {
+          p2p_ll_allreduce_kernel<2, true, true>
+              <<<grid, kLlArThreads, 0, cu_stream>>>(tbl, in_v, out_v,
+                                                     npack, self);
+        } else {
+          p2p_ll_allreduce_kernel<2, false, true>
+              <<<grid, kLlArThreads, 0, cu_stream>>>(tbl, in_v, out_v,
+                                                     npack, self);
+        }
+      }
+      ONECAT_CUDA_CHECK(cudaGetLastError());
+      return ONECAT_OK;
+    }
     if (W == 4) {
       if (dtype == ONECAT_DTYPE_FP16) {
         p2p_ll_allreduce_kernel<4, true>
